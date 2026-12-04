@@ -29,6 +29,7 @@ services:
     env_file: .env
     volumes:
       - ./backup:/app/backup
+      - ./backups:/app/backups
       - ./models:/app/models
       - ./config:/app/config
 
