@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+from email import message_from_bytes
 
 from imapclient import IMAPClient
 from loguru import logger
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, load_only
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from infermail.db.helpers import get_or_create_label
@@ -55,6 +56,30 @@ def _move_batch(client: IMAPClient, uids: list[int], target_folder: str) -> None
         client.expunge()
 
 
+def _fetch_message_ids(client: IMAPClient, uids: list[int]) -> dict[str, int]:
+    """Return {Message-ID: uid} for the given UIDs of the selected folder."""
+    result: dict[str, int] = {}
+    for i in range(0, len(uids), _BATCH):
+        data = client.fetch(uids[i : i + _BATCH], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"])
+        for uid, parts in data.items():
+            raw = next((v for k, v in parts.items() if k.startswith(b"BODY[")), None)
+            if not raw:
+                continue
+            message_id = str(message_from_bytes(raw).get("Message-ID", "")).strip()
+            if message_id:
+                result[message_id] = uid
+    return result
+
+
+def _still_in_folder(client: IMAPClient, folder: str, message_id: str) -> bool:
+    """True if the message is still in ``folder``, or if that cannot be ruled out."""
+    try:
+        client.select_folder(folder, readonly=True)
+        return bool(client.search(["HEADER", "Message-ID", message_id]))
+    except Exception:
+        return True
+
+
 def _scan_feedback(
     client: IMAPClient,
     session: Session,
@@ -64,10 +89,10 @@ def _scan_feedback(
 ) -> int:
     """Detect user-initiated moves and write manual classifications.
 
-    For each managed folder, fetches current UIDs from IMAP and compares them
-    to the DB. Emails whose UID now lives in a different folder than the DB
-    recorded are written as ``method=manual`` classifications — ground truth
-    for retraining.
+    IMAP UIDs are only unique within one folder, so messages are identified by
+    their Message-ID. Emails found in a different folder than the DB recorded,
+    and no longer present in the recorded one, are written as ``method=manual``
+    classifications — ground truth for retraining.
 
     Returns the number of classifications written (or that would be written in
     dry-run mode).
@@ -81,19 +106,42 @@ def _scan_feedback(
             logger.warning(f"[{account.name}] Feedback scan: cannot access {folder!r}: {e}")
             continue
 
-        if not uids:
+        known_uids = {
+            row[0]
+            for row in session.query(Email.imap_uid).filter(
+                Email.account_id == account.id,
+                Email.imap_folder == folder,
+                Email.imap_uid.is_not(None),
+            )
+        }
+        unknown_uids = sorted(uids - known_uids)
+        if not unknown_uids:
             continue
 
-        # Emails whose UID is now in this folder but whose DB record says otherwise
-        mismatched = (
+        try:
+            found = _fetch_message_ids(client, unknown_uids)
+        except Exception as e:
+            logger.warning(f"[{account.name}] Feedback scan: cannot read {folder!r}: {e}")
+            continue
+        if not found:
+            continue
+
+        # Emails that are now in this folder but whose DB record says otherwise
+        candidates = (
             session.query(Email)
+            .options(load_only(Email.id, Email.message_id, Email.imap_uid, Email.imap_folder))
             .filter(
                 Email.account_id == account.id,
-                Email.imap_uid.in_(uids),
+                Email.message_id.in_(list(found)),
                 Email.imap_folder != folder,
             )
             .all()
         )
+        mismatched = [
+            email
+            for email in candidates
+            if not _still_in_folder(client, email.imap_folder, email.message_id)
+        ]
         if not mismatched:
             continue
 
@@ -127,6 +175,7 @@ def _scan_feedback(
                     classified_at=now,
                 ))
             email.imap_folder = folder
+            email.imap_uid = found[email.message_id]
             written += 1
 
         session.commit()
@@ -149,7 +198,9 @@ def _sync_account(
     emails = (
         session.query(Email)
         .options(
-            joinedload(Email.classifications).joinedload(EmailClassification.label)
+            # Bodies and headers are not needed here and would cost several GB of RAM.
+            load_only(Email.id, Email.imap_uid, Email.imap_folder),
+            joinedload(Email.classifications).joinedload(EmailClassification.label),
         )
         .filter(
             Email.account_id == account.id,
